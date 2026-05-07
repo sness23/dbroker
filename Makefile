@@ -1,29 +1,38 @@
-# broker — top-level Makefile (Phase 0 stub)
-#
-# Real targets land in Phase 1. For now this just declares intent
-# and gives `make` something polite to say.
-
 CC      ?= gcc
 CFLAGS  ?= -O2 -g -Wall -Wextra -Wpedantic -std=c11 -D_GNU_SOURCE
 LDFLAGS ?=
 
-.PHONY: all broker tools bench clean help
+BROKER_SRCS := src/broker.c src/frame.c
+BROKER_HDRS := src/frame.h src/log.h
 
-all: help
+.PHONY: all broker tools bench clean help test-smoke
+
+all: broker tools
 
 help:
-	@echo "broker — Phase 0 (skeleton). Real build targets land in Phase 1."
-	@echo ""
-	@echo "Planned targets:"
-	@echo "  make broker    # build src/broker"
-	@echo "  make tools     # build tools/broker-tail (C); broker-relay is Python, no build"
-	@echo "  make bench     # build bench/bench-producer + bench/bench-consumer"
-	@echo "  make all       # everything"
-	@echo "  make clean     # remove build artifacts"
+	@echo "Targets:"
+	@echo "  make all          # build broker + tools"
+	@echo "  make broker       # build src/broker"
+	@echo "  make tools        # build tools/broker-tail"
+	@echo "  make test-smoke   # build and run integration smoke test"
+	@echo "  make clean"
 
-broker tools bench:
-	@echo "[Phase 0] target '$@' is not implemented yet. See README.md."
+broker: src/broker
+
+src/broker: $(BROKER_SRCS) $(BROKER_HDRS)
+	$(CC) $(CFLAGS) $(BROKER_SRCS) -o $@ $(LDFLAGS)
+
+tools: tools/broker-tail
+
+tools/broker-tail: tools/broker-tail.c src/frame.c src/frame.h
+	$(CC) $(CFLAGS) tools/broker-tail.c src/frame.c -o $@ $(LDFLAGS)
+
+bench:
+	@echo "[Phase 5] bench targets land later. See README.md."
 	@false
 
 clean:
-	@echo "[Phase 0] nothing to clean yet."
+	rm -f src/*.o src/broker tools/broker-tail
+
+test-smoke: all
+	@python3 test/smoke.py
