@@ -1,0 +1,25 @@
+# Build artifacts
+*.o
+*.a
+*.so
+src/broker
+tools/broker-tail
+bench/bench-producer
+bench/bench-consumer
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# Editor
+*.swp
+.DS_Store
+
+# Bench output
+bench/results/
+*.bench.json
+*.bench.txt
+
+# SHM artifacts (in case anything escapes /tmp)
+*.shm
