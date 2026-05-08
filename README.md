@@ -13,7 +13,7 @@ A small, local-first message broker. Single C process, three transports (TCP / U
 | 4 | done | UDP transport (publish-only) + cross-transport fan-out test |
 | 5a | done | SHM transport (SPSC ring + memfd + eventfd via SCM_RIGHTS) |
 | 5b | done | Bench harness (raw + broker-mediated, one-way + ping-pong, run.sh driver) |
-| 5c | not started | `broker-shm://` target in zknobs/spacemouse |
+| 5c | done | `broker-shm://` target in zknobs/spacemouse |
 | 6 | not started | Recorder + replay |
 | 7 | not started | Mirror smol6, OBS overlay |
 

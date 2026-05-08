@@ -63,7 +63,12 @@ class BrokerTarget(NamedTuple):
     topic: str
 
 
-Target = Union[WsTarget, BrokerTarget]
+class BrokerShmTarget(NamedTuple):
+    path: str
+    topic: str
+
+
+Target = Union[WsTarget, BrokerTarget, BrokerShmTarget]
 
 
 def parse_target(url: str) -> Target:
@@ -72,6 +77,7 @@ def parse_target(url: str) -> Target:
     Supported forms:
       ws://HOST[:PORT]                         -> WsTarget (default port 8889)
       broker://HOST[:PORT]/TOPIC               -> BrokerTarget (default port 11001)
+      broker-shm:///TOPIC                      -> BrokerShmTarget (default sock /tmp/broker.sock)
     """
     u = urlparse(url)
     if u.scheme == "ws":
@@ -87,8 +93,19 @@ def parse_target(url: str) -> Target:
             raise ValueError("broker:// URL must include /<topic>, e.g. "
                              "broker://127.0.0.1:11001/input.knobs")
         return BrokerTarget(u.hostname, u.port or DEFAULT_PUB_PORT, topic)
+    if u.scheme == "broker-shm":
+        # SHM is single-host (Unix socket); no remote host. Reject any host
+        # to keep the URL form unambiguous.
+        if u.hostname:
+            raise ValueError("broker-shm:// URL must not include a host; "
+                             "use broker-shm:///TOPIC")
+        topic = (u.path or "").lstrip("/")
+        if not topic:
+            raise ValueError("broker-shm:// URL must include /<topic>, e.g. "
+                             "broker-shm:///input.knobs")
+        return BrokerShmTarget(DEFAULT_SHM_PATH, topic)
     raise ValueError(f"unknown target scheme {u.scheme!r}; "
-                     f"expected ws:// or broker://")
+                     f"expected ws://, broker://, or broker-shm://")
 
 
 def encode_frame(topic: bytes, payload: bytes) -> bytes:

@@ -13,8 +13,8 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(REPO, "clients", "python"))
 
 from broker_client import (  # noqa: E402
-    BrokerPublisher, BrokerSubscriber, BrokerTarget, BrokerUdpPublisher,
-    WsTarget, encode_frame, parse_target,
+    BrokerPublisher, BrokerShmTarget, BrokerSubscriber, BrokerTarget,
+    BrokerUdpPublisher, DEFAULT_SHM_PATH, WsTarget, encode_frame, parse_target,
 )
 
 BROKER   = os.path.join(REPO, "src", "broker")
@@ -64,7 +64,15 @@ def test_parse_target():
         BrokerTarget("127.0.0.1", 11001, "input.knobs")
     assert parse_target("broker://host/foo.bar") == BrokerTarget("host", 11001, "foo.bar")
 
-    for bad in ("http://x", "broker://x", "broker:///topic", "x"):
+    # SHM target
+    assert parse_target("broker-shm:///input.knobs") == \
+        BrokerShmTarget(DEFAULT_SHM_PATH, "input.knobs")
+    assert parse_target("broker-shm:///some.deep.topic") == \
+        BrokerShmTarget(DEFAULT_SHM_PATH, "some.deep.topic")
+
+    for bad in ("http://x", "broker://x", "broker:///topic", "x",
+                "broker-shm://", "broker-shm:///",
+                "broker-shm://host/topic"):
         try:
             parse_target(bad)
         except ValueError:
