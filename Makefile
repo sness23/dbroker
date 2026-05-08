@@ -53,4 +53,7 @@ test-relay: all
 test-shm: all
 	@python3 test/test_shm.py
 
-test: test-smoke test-client test-relay test-shm
+test-record-replay: all
+	@python3 test/test_record_replay.py
+
+test: test-smoke test-client test-relay test-shm test-record-replay

@@ -14,7 +14,7 @@ A small, local-first message broker. Single C process, three transports (TCP / U
 | 5a | done | SHM transport (SPSC ring + memfd + eventfd via SCM_RIGHTS) |
 | 5b | done | Bench harness (raw + broker-mediated, one-way + ping-pong, run.sh driver) |
 | 5c | done | `broker-shm://` target in zknobs/spacemouse |
-| 6 | not started | Recorder + replay |
+| 6 | done | `broker-record` + `broker-replay` (binary `.brec` format, --speed, --once-fast) |
 | 7 | not started | Mirror smol6, OBS overlay |
 
 ## Layout

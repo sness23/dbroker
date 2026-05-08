@@ -1,0 +1,103 @@
+#!/usr/bin/env python3
+"""broker-record: subscribe to topics, write timestamped frames to a file.
+
+  ./tools/broker-record session.brec --topic input.knobs --topic input.spacemouse
+
+File format (little-endian):
+    Header (16 B):
+      [u32 magic = 0xCAFEFEED][u32 format_version = 1][u64 created_realtime_ns]
+    Per-entry:
+      [u64 timestamp_ns_monotonic][u32 frame_len][frame_bytes]
+    EOF.
+"""
+
+import argparse
+import os
+import signal
+import socket
+import struct
+import sys
+import time
+
+try:
+    from broker_client import BrokerSubscriber, encode_frame
+except ImportError:
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                    "..", "clients", "python"))
+    from broker_client import BrokerSubscriber, encode_frame
+
+MAGIC          = 0xCAFEFEED
+FORMAT_VERSION = 1
+HEADER_FMT     = "<IIQ"        # magic, version, created_realtime_ns
+ENTRY_FMT      = "<QI"          # timestamp_monotonic_ns, frame_len
+
+DEFAULT_BROKER_HOST = "127.0.0.1"
+DEFAULT_BROKER_PORT = 11002
+
+_stop = False
+def _on_signal(_signo, _frame):
+    global _stop
+    _stop = True
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Subscribe to broker topics and write a binary recording file.")
+    parser.add_argument("output", help="output file path (.brec by convention)")
+    parser.add_argument("--topic", action="append", required=True,
+                        help="topic to subscribe to (repeatable; at least one required)")
+    parser.add_argument("--broker-host", default=DEFAULT_BROKER_HOST)
+    parser.add_argument("--broker-port", type=int, default=DEFAULT_BROKER_PORT)
+    parser.add_argument("--duration", type=float, default=0,
+                        help="auto-stop after N seconds (default 0 = until Ctrl-C)")
+    parser.add_argument("--quiet", action="store_true")
+    args = parser.parse_args()
+
+    signal.signal(signal.SIGINT,  _on_signal)
+    signal.signal(signal.SIGTERM, _on_signal)
+
+    sub = BrokerSubscriber(args.broker_host, args.broker_port, args.topic)
+    sub.connect()
+    if not args.quiet:
+        print(f"[record] subscribed to {args.topic} at "
+              f"tcp://{args.broker_host}:{args.broker_port}")
+        print(f"[record] writing to {args.output}")
+
+    count = 0
+    deadline = (time.monotonic() + args.duration) if args.duration > 0 else None
+
+    with open(args.output, "wb") as f:
+        f.write(struct.pack(HEADER_FMT, MAGIC, FORMAT_VERSION, time.time_ns()))
+
+        # Short socket timeout so we can wake up periodically to check
+        # the stop flag and the duration deadline.
+        sub._sock.settimeout(0.2)  # type: ignore[attr-defined]
+        try:
+            while not _stop:
+                if deadline is not None and time.monotonic() >= deadline:
+                    break
+                try:
+                    frame = next(sub.frames())
+                except StopIteration:
+                    break
+                except (socket.timeout, TimeoutError):
+                    continue
+                except (ConnectionError, OSError) as e:
+                    if _stop: break
+                    print(f"[record] connection problem: {e}", file=sys.stderr)
+                    break
+                topic, payload = frame
+                wire = encode_frame(topic, payload)
+                ts = time.monotonic_ns()
+                f.write(struct.pack(ENTRY_FMT, ts, len(wire)))
+                f.write(wire)
+                count += 1
+        finally:
+            sub.close()
+
+    if not args.quiet:
+        print(f"[record] {count} frames written to {args.output}")
+
+
+if __name__ == "__main__":
+    main()

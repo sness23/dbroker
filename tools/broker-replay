@@ -1,0 +1,131 @@
+#!/usr/bin/env python3
+"""broker-replay: read a recording and publish frames at original (or scaled) timing.
+
+  ./tools/broker-replay session.brec
+  ./tools/broker-replay session.brec --speed 0.5     # half speed
+  ./tools/broker-replay session.brec --speed 10      # 10x speed
+  ./tools/broker-replay session.brec --once-fast     # ignore timestamps, dump as fast as possible
+
+The recorded frames carry their own topic in the v1 wire header, so they
+go straight to the broker's pub-in port and get fanned out to whichever
+subscribers exist at replay time.
+"""
+
+import argparse
+import os
+import signal
+import socket
+import struct
+import sys
+import time
+
+MAGIC          = 0xCAFEFEED
+FORMAT_VERSION = 1
+HEADER_FMT     = "<IIQ"
+HEADER_LEN     = struct.calcsize(HEADER_FMT)
+ENTRY_FMT      = "<QI"
+ENTRY_HDR_LEN  = struct.calcsize(ENTRY_FMT)
+
+DEFAULT_BROKER_HOST = "127.0.0.1"
+DEFAULT_BROKER_PORT = 11001
+
+_stop = False
+def _on_signal(_signo, _frame):
+    global _stop
+    _stop = True
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Replay a recorded broker session, publishing frames to the broker.")
+    parser.add_argument("input", help="recording file (e.g. session.brec)")
+    parser.add_argument("--broker-host", default=DEFAULT_BROKER_HOST)
+    parser.add_argument("--broker-port", type=int, default=DEFAULT_BROKER_PORT)
+    parser.add_argument("--speed", type=float, default=1.0,
+                        help="speed multiplier (>0). 1.0 = original timing. "
+                             "10.0 = 10x faster. 0.5 = half speed.")
+    parser.add_argument("--once-fast", action="store_true",
+                        help="ignore recorded timestamps; dump all frames as fast as possible")
+    parser.add_argument("--quiet", action="store_true")
+    args = parser.parse_args()
+
+    if args.speed <= 0:
+        print("--speed must be > 0", file=sys.stderr); sys.exit(2)
+
+    signal.signal(signal.SIGINT,  _on_signal)
+    signal.signal(signal.SIGTERM, _on_signal)
+
+    if not os.path.exists(args.input):
+        print(f"file not found: {args.input}", file=sys.stderr); sys.exit(1)
+
+    with open(args.input, "rb") as f:
+        hdr = f.read(HEADER_LEN)
+        if len(hdr) != HEADER_LEN:
+            print(f"file too short: {args.input}", file=sys.stderr); sys.exit(1)
+        magic, ver, created = struct.unpack(HEADER_FMT, hdr)
+        if magic != MAGIC:
+            print(f"bad magic 0x{magic:08x} in {args.input}", file=sys.stderr); sys.exit(1)
+        if ver != FORMAT_VERSION:
+            print(f"unsupported recording format version {ver}", file=sys.stderr); sys.exit(1)
+
+        # Read all entries upfront so we can compute deltas relative to the first one.
+        entries = []   # list of (timestamp_ns, frame_bytes)
+        while True:
+            ehdr = f.read(ENTRY_HDR_LEN)
+            if not ehdr: break
+            if len(ehdr) != ENTRY_HDR_LEN:
+                print(f"truncated entry header at offset {f.tell()}", file=sys.stderr)
+                break
+            ts, flen = struct.unpack(ENTRY_FMT, ehdr)
+            frame = f.read(flen)
+            if len(frame) != flen:
+                print(f"truncated frame body at offset {f.tell()}", file=sys.stderr)
+                break
+            entries.append((ts, frame))
+
+    if not entries:
+        if not args.quiet:
+            print("[replay] file contains no frames")
+        return
+
+    if not args.quiet:
+        first = entries[0][0]; last = entries[-1][0]
+        span_s = (last - first) / 1e9
+        print(f"[replay] {len(entries)} frames spanning {span_s:.3f}s "
+              f"(target speed {args.speed}x)")
+
+    s = socket.create_connection((args.broker_host, args.broker_port))
+    s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+
+    try:
+        if args.once_fast:
+            for _, frame in entries:
+                if _stop: break
+                s.sendall(frame)
+        else:
+            t_first = entries[0][0]
+            t_replay_start_ns = time.monotonic_ns()
+            for ts, frame in entries:
+                if _stop: break
+                offset_ns  = int((ts - t_first) / args.speed)
+                target_ns  = t_replay_start_ns + offset_ns
+                # Sleep until the right replay time. For sub-millisecond
+                # accuracy we mix sleep + spin.
+                while True:
+                    now = time.monotonic_ns()
+                    remaining = target_ns - now
+                    if remaining <= 0:
+                        break
+                    if remaining > 1_000_000:        # > 1 ms
+                        time.sleep(min(remaining / 1e9, 0.001))
+                    # else: tight spin until we hit target
+                s.sendall(frame)
+    finally:
+        s.close()
+
+    if not args.quiet:
+        print("[replay] done")
+
+
+if __name__ == "__main__":
+    main()
