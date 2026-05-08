@@ -13,13 +13,14 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(REPO, "clients", "python"))
 
 from broker_client import (  # noqa: E402
-    BrokerPublisher, BrokerSubscriber, BrokerTarget, WsTarget,
-    encode_frame, parse_target,
+    BrokerPublisher, BrokerSubscriber, BrokerTarget, BrokerUdpPublisher,
+    WsTarget, encode_frame, parse_target,
 )
 
 BROKER   = os.path.join(REPO, "src", "broker")
 PUB_PORT = 11001
 SUB_PORT = 11002
+UDP_PORT = 11003
 
 
 def parse_one(buf):
@@ -196,11 +197,63 @@ def test_subscriber_roundtrip():
             proc.kill(); proc.wait()
 
 
+def test_udp_to_tcp_fanout():
+    """A UDP-published frame should be delivered to a TCP subscriber.
+
+    This validates the cross-transport fan-out promise from PROTOCOL.md:
+    a frame on any transport reaches subscribers on any other transport.
+    """
+    if not os.path.exists(BROKER):
+        fail(f"broker binary not found at {BROKER}; run `make` first")
+
+    proc = subprocess.Popen([BROKER], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        for _ in range(50):
+            try:
+                socket.create_connection(("127.0.0.1", PUB_PORT), timeout=0.1).close()
+                break
+            except OSError:
+                time.sleep(0.02)
+        else:
+            fail("broker never came up")
+
+        with BrokerSubscriber("127.0.0.1", SUB_PORT, ["input.knobs"]) as sub:
+            time.sleep(0.05)
+            with BrokerUdpPublisher("127.0.0.1", UDP_PORT, "input.knobs") as pub:
+                pub.publish(b'{"udp":1}')
+                pub.publish(b'{"udp":2}')
+                pub.publish(b'{"udp":3}')
+            time.sleep(0.1)
+
+            seen = []
+            sub._sock.settimeout(2.0)  # type: ignore[attr-defined]
+            try:
+                it = sub.frames()
+                for _ in range(3):
+                    seen.append(next(it))
+            except (StopIteration, socket.timeout):
+                pass
+
+        if len(seen) != 3:
+            fail(f"UDP→TCP expected 3 frames, got {len(seen)}: {seen}")
+        if seen != [(b"input.knobs", b'{"udp":1}'),
+                    (b"input.knobs", b'{"udp":2}'),
+                    (b"input.knobs", b'{"udp":3}')]:
+            fail(f"UDP→TCP fan-out wrong: {seen}")
+        print("PASS: UDP publish → TCP subscribe (cross-transport fan-out)")
+    finally:
+        proc.send_signal(signal.SIGINT)
+        try: proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            proc.kill(); proc.wait()
+
+
 def main():
     test_parse_target()
     test_encode_frame()
     test_publisher_roundtrip()
     test_subscriber_roundtrip()
+    test_udp_to_tcp_fanout()
     print("All client tests passed.")
 
 
