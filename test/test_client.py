@@ -12,7 +12,10 @@ import time
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(REPO, "clients", "python"))
 
-from broker_client import BrokerPublisher, parse_target, WsTarget, BrokerTarget, encode_frame  # noqa: E402
+from broker_client import (  # noqa: E402
+    BrokerPublisher, BrokerSubscriber, BrokerTarget, WsTarget,
+    encode_frame, parse_target,
+)
 
 BROKER   = os.path.join(REPO, "src", "broker")
 PUB_PORT = 11001
@@ -129,10 +132,75 @@ def test_publisher_roundtrip():
             proc.kill(); proc.wait()
 
 
+def test_subscriber_roundtrip():
+    """Use BrokerPublisher and BrokerSubscriber together against a real broker."""
+    if not os.path.exists(BROKER):
+        fail(f"broker binary not found at {BROKER}; run `make` first")
+
+    proc = subprocess.Popen([BROKER], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        for _ in range(50):
+            try:
+                socket.create_connection(("127.0.0.1", PUB_PORT), timeout=0.1).close()
+                break
+            except OSError:
+                time.sleep(0.02)
+        else:
+            fail("broker never came up")
+
+        # bad-input checks
+        try:
+            BrokerSubscriber("127.0.0.1", SUB_PORT, [])
+            fail("empty topic list should be rejected")
+        except ValueError:
+            pass
+        try:
+            BrokerSubscriber("127.0.0.1", SUB_PORT, ["bad topic with space"])
+            fail("topic with space should be rejected")
+        except ValueError:
+            pass
+
+        # subscribe to two topics, publish three frames, iterate, verify
+        with BrokerSubscriber("127.0.0.1", SUB_PORT,
+                              ["input.knobs", "input.spacemouse"]) as sub:
+            time.sleep(0.05)
+            with BrokerPublisher("127.0.0.1", PUB_PORT, "input.knobs") as pub_k:
+                pub_k.publish(b'{"x":1}')
+                pub_k.publish(b'{"x":2}')
+            with BrokerPublisher("127.0.0.1", PUB_PORT, "input.spacemouse") as pub_m:
+                pub_m.publish(b'{"y":3}')
+            time.sleep(0.1)
+
+            seen = []
+            it = sub.frames()
+            try:
+                # Read three frames with a timeout so we don't hang on regression.
+                for _ in range(3):
+                    sub._sock.settimeout(2.0)  # type: ignore[attr-defined]
+                    seen.append(next(it))
+            except StopIteration:
+                pass
+
+        if len(seen) != 3:
+            fail(f"expected 3 frames, got {len(seen)}: {seen}")
+        if seen != [(b"input.knobs", b'{"x":1}'),
+                    (b"input.knobs", b'{"x":2}'),
+                    (b"input.spacemouse", b'{"y":3}')]:
+            fail(f"frame contents/order wrong: {seen}")
+
+        print("PASS: BrokerSubscriber round-trip")
+    finally:
+        proc.send_signal(signal.SIGINT)
+        try: proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            proc.kill(); proc.wait()
+
+
 def main():
     test_parse_target()
     test_encode_frame()
     test_publisher_roundtrip()
+    test_subscriber_roundtrip()
     print("All client tests passed.")
 
 

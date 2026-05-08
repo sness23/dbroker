@@ -1,0 +1,110 @@
+#!/usr/bin/env python3
+"""broker-relay: subscribe to broker topics, forward payloads to a smol6 WebSocket.
+
+Default behavior: subscribes to input.knobs + input.spacemouse on tcp/11002,
+forwards each payload (UTF-8 text) to ws://127.0.0.1:8889. Reconnects on
+either side if the connection drops.
+
+  ./tools/broker-relay
+  ./tools/broker-relay --topic input.knobs --topic input.spacemouse
+  ./tools/broker-relay --ws-url ws://127.0.0.1:8889
+  ./tools/broker-relay --broker-host 127.0.0.1 --broker-port 11002
+"""
+
+import argparse
+import os
+import signal
+import sys
+import time
+
+import websocket  # websocket-client (sync)
+
+# broker_client lives next door in the broker repo.
+try:
+    from broker_client import BrokerSubscriber
+except ImportError:
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                    "..", "clients", "python"))
+    from broker_client import BrokerSubscriber
+
+DEFAULT_BROKER_HOST = "127.0.0.1"
+DEFAULT_BROKER_PORT = 11002
+DEFAULT_WS_URL      = "ws://127.0.0.1:8889"
+DEFAULT_TOPICS      = ["input.knobs", "input.spacemouse"]
+RECONNECT_DELAY_SEC = 2.0
+
+_stop = False
+def _on_signal(_signo, _frame):
+    global _stop
+    _stop = True
+
+
+def run_once(broker_host, broker_port, topics, ws_url, verbose):
+    """One connect-and-forward cycle. Returns when the connection drops."""
+    sub = BrokerSubscriber(broker_host, broker_port, topics)
+    sub.connect()
+    print(f"[relay] subscribed to {topics} at tcp://{broker_host}:{broker_port}")
+
+    ws = websocket.WebSocket()
+    ws.connect(ws_url)
+    print(f"[relay] forwarding to {ws_url}")
+
+    forwarded = 0
+    try:
+        for topic, payload in sub.frames():
+            if _stop:
+                break
+            try:
+                text = payload.decode("utf-8")
+            except UnicodeDecodeError:
+                print(f"[relay] WARN: dropping non-UTF-8 payload on "
+                      f"'{topic.decode('utf-8', 'replace')}' ({len(payload)} B)")
+                continue
+            ws.send(text)
+            forwarded += 1
+            if verbose:
+                print(f"[relay] {topic.decode('utf-8', 'replace')} -> ws "
+                      f"({len(payload)} B)")
+    finally:
+        try: ws.close()
+        except Exception: pass
+        sub.close()
+        print(f"[relay] cycle ended (forwarded={forwarded})")
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Subscribe to broker topics, forward payloads to a WebSocket.")
+    parser.add_argument("--broker-host", default=DEFAULT_BROKER_HOST,
+                        help=f"broker host (default: {DEFAULT_BROKER_HOST})")
+    parser.add_argument("--broker-port", type=int, default=DEFAULT_BROKER_PORT,
+                        help=f"broker SUB port (default: {DEFAULT_BROKER_PORT})")
+    parser.add_argument("--ws-url", default=DEFAULT_WS_URL,
+                        help=f"target WebSocket URL (default: {DEFAULT_WS_URL})")
+    parser.add_argument("--topic", action="append", default=None,
+                        help=f"topic(s) to subscribe to (repeatable). "
+                             f"Default: {' '.join(DEFAULT_TOPICS)}")
+    parser.add_argument("--verbose", action="store_true",
+                        help="log every forwarded frame")
+    args = parser.parse_args()
+
+    topics = args.topic if args.topic else DEFAULT_TOPICS
+
+    signal.signal(signal.SIGINT,  _on_signal)
+    signal.signal(signal.SIGTERM, _on_signal)
+
+    while not _stop:
+        try:
+            run_once(args.broker_host, args.broker_port, topics, args.ws_url,
+                     args.verbose)
+        except (ConnectionRefusedError, ConnectionResetError, BrokenPipeError,
+                ConnectionError, OSError, websocket.WebSocketException) as e:
+            if _stop:
+                break
+            print(f"[relay] connection problem ({e}); retrying in "
+                  f"{RECONNECT_DELAY_SEC:.0f}s...")
+            time.sleep(RECONNECT_DELAY_SEC)
+
+
+if __name__ == "__main__":
+    main()

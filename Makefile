@@ -40,4 +40,7 @@ test-smoke: all
 test-client: all
 	@python3 test/test_client.py
 
-test: test-smoke test-client
+test-relay: all
+	@python3 test/test_relay.py
+
+test: test-smoke test-client test-relay

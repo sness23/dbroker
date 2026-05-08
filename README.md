@@ -9,7 +9,7 @@ A small, local-first message broker. Single C process, three transports (TCP / U
 | 0 | done | Repo, protocol spec, architecture doc, benchmark methodology |
 | 1 | done | TCP-only broker + `broker-tail` CLI |
 | 2 | done | `zknobs` + `spacemouse` `--target` flag, `broker_client.py` |
-| 3 | not started | Python relay → smol6; end-to-end working |
+| 3 | done | Python relay → smol6; end-to-end test in place |
 | 4 | not started | UDP transport |
 | 5 | not started | SHM transport (port from zbroker0) |
 | 6 | not started | Recorder + replay |

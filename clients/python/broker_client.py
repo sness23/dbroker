@@ -1,10 +1,9 @@
 """Python client for the broker. v1 wire protocol.
 
-Currently provides:
-  - BrokerPublisher: sync TCP publisher to tcp/11001.
-  - parse_target(): parse a "ws://..." or "broker://..." URL.
-
-Subscriber support lands in Phase 3 (with the relay).
+Provides:
+  - BrokerPublisher  — sync TCP publisher to tcp/11001.
+  - BrokerSubscriber — sync TCP subscriber to tcp/11002, iterates frames.
+  - parse_target()   — parse a "ws://..." or "broker://..." URL.
 
 Wire format (matches PROTOCOL.md):
   [u32 total_len LE][u8 version=1][u16 topic_len LE][topic UTF-8][payload]
@@ -14,7 +13,7 @@ from __future__ import annotations
 
 import socket
 import struct
-from typing import NamedTuple, Optional, Union
+from typing import Iterable, Iterator, List, NamedTuple, Optional, Tuple, Union
 from urllib.parse import urlparse
 
 FRAME_VERSION = 1
@@ -123,6 +122,110 @@ class BrokerPublisher:
 
     # context-manager sugar
     def __enter__(self) -> "BrokerPublisher":
+        self.connect()
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+
+class BrokerSubscriber:
+    """Sync TCP subscriber. Sends `SUB t1 t2 ...\\n`, then iterates frames.
+
+    Usage:
+        sub = BrokerSubscriber("127.0.0.1", 11002, ["input.knobs"])
+        sub.connect()
+        for topic, payload in sub.frames():
+            print(topic, payload)
+        sub.close()
+    """
+
+    def __init__(self, host: str, port: int, topics: Iterable[str]):
+        self.host   = host
+        self.port   = port
+        self.topics = list(topics)
+        if not self.topics:
+            raise ValueError("must subscribe to at least one topic")
+        for t in self.topics:
+            if not t or " " in t or "\n" in t or "\r" in t:
+                raise ValueError(f"invalid topic name {t!r}")
+        self._sock: Optional[socket.socket] = None
+        self._buf  = b""
+
+    def connect(self, timeout: Optional[float] = 5.0) -> None:
+        s = socket.create_connection((self.host, self.port), timeout=timeout)
+        s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        line = ("SUB " + " ".join(self.topics) + "\n").encode("utf-8")
+        s.sendall(line)
+
+        # read OK\n (or ERR ...\n)
+        ack = b""
+        while b"\n" not in ack:
+            chunk = s.recv(64)
+            if not chunk:
+                raise ConnectionError("broker closed during handshake")
+            ack += chunk
+            if len(ack) > 1024:
+                raise RuntimeError("broker handshake response too long")
+        nl = ack.index(b"\n")
+        first_line = ack[:nl]
+        if not first_line.startswith(b"OK"):
+            raise RuntimeError(f"broker handshake error: {first_line!r}")
+        # any bytes after OK\n are the start of the frame stream (rare but possible)
+        self._buf = ack[nl + 1:]
+        s.settimeout(None)
+        self._sock = s
+
+    def frames(self) -> Iterator[Tuple[bytes, bytes]]:
+        """Generator yielding (topic_bytes, payload_bytes) pairs.
+
+        Blocks on socket reads. Raises ConnectionError when the broker closes.
+        """
+        if self._sock is None:
+            raise RuntimeError("not connected; call connect() first")
+        while True:
+            # drain any complete frames in the buffer first
+            while True:
+                frame, rest = self._try_parse_one(self._buf)
+                if frame is None:
+                    break
+                self._buf = rest
+                yield frame
+            # need more bytes
+            chunk = self._sock.recv(8192)
+            if not chunk:
+                raise ConnectionError("broker closed connection")
+            self._buf += chunk
+
+    @staticmethod
+    def _try_parse_one(buf: bytes):
+        if len(buf) < 4:
+            return None, buf
+        (total_len,) = struct.unpack("<I", buf[:4])
+        if total_len < 3 or total_len > FRAME_MAX_LEN:
+            raise ValueError(f"malformed frame: total_len={total_len}")
+        if len(buf) < 4 + total_len:
+            return None, buf
+        body = buf[4:4 + total_len]
+        version, topic_len = struct.unpack("<BH", body[:3])
+        if version != FRAME_VERSION:
+            raise ValueError(f"unsupported frame version {version}")
+        if 3 + topic_len > total_len:
+            raise ValueError(f"malformed frame: topic_len={topic_len} > total_len={total_len}")
+        topic   = body[3:3 + topic_len]
+        payload = body[3 + topic_len:]
+        return (topic, payload), buf[4 + total_len:]
+
+    def close(self) -> None:
+        if self._sock is not None:
+            try:
+                self._sock.close()
+            except OSError:
+                pass
+            self._sock = None
+        self._buf = b""
+
+    def __enter__(self) -> "BrokerSubscriber":
         self.connect()
         return self
 
