@@ -4,13 +4,11 @@ A small, local-first message broker. Single C process, three transports (TCP / U
 
 ## Status
 
-**Phase 0** (in progress) — repo skeleton and protocol spec. No compiled code yet.
-
 | Phase | Status | Deliverable |
 |-------|--------|-------------|
-| 0 | in progress | Repo, protocol spec, architecture doc, benchmark methodology |
-| 1 | not started | TCP-only broker + `broker-tail` CLI |
-| 2 | not started | `zknobs` + `spacemouse` `--target` flag |
+| 0 | done | Repo, protocol spec, architecture doc, benchmark methodology |
+| 1 | done | TCP-only broker + `broker-tail` CLI |
+| 2 | done | `zknobs` + `spacemouse` `--target` flag, `broker_client.py` |
 | 3 | not started | Python relay → smol6; end-to-end working |
 | 4 | not started | UDP transport |
 | 5 | not started | SHM transport (port from zbroker0) |
@@ -20,14 +18,32 @@ A small, local-first message broker. Single C process, three transports (TCP / U
 ## Layout
 
 ```
-src/        broker source (C)
-tools/      broker-tail, broker-relay (Python), other CLIs
-bench/      bench-producer, bench-consumer
-docs/       additional design notes
-PROTOCOL.md wire frame and handshake
-ARCH.md     high-level architecture
-BENCHMARK.md latency methodology
+src/             broker source (C)
+tools/           broker-tail, broker-relay (Python), other CLIs
+bench/           bench-producer, bench-consumer
+clients/python/  broker_client.py — Python publisher library
+test/            integration tests
+docs/            additional design notes
+PROTOCOL.md      wire frame and handshake
+ARCH.md          high-level architecture
+BENCHMARK.md     latency methodology
 ```
+
+## Python client
+
+`clients/python/broker_client.py` is the canonical Python library — `BrokerPublisher` for v1, plus `parse_target()` that handles both `ws://...` and `broker://...` URLs.
+
+Producers in other repos (e.g. `zknobs`, `spacemouse`) import it via:
+
+```python
+try:
+    from broker_client import BrokerPublisher, BrokerTarget, parse_target
+except ImportError:
+    sys.path.insert(0, os.path.expanduser("~/data/dev/broker/clients/python"))
+    from broker_client import BrokerPublisher, BrokerTarget, parse_target
+```
+
+This means the broker repo must live at `~/data/dev/broker/` (or `clients/python/` must otherwise be on the producer's `PYTHONPATH`).
 
 ## Build
 

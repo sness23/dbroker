@@ -36,3 +36,8 @@ clean:
 
 test-smoke: all
 	@python3 test/smoke.py
+
+test-client: all
+	@python3 test/test_client.py
+
+test: test-smoke test-client
