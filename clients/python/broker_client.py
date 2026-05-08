@@ -22,6 +22,7 @@ TOPIC_MAX_LEN = 65535
 
 DEFAULT_PUB_PORT = 11001
 DEFAULT_SUB_PORT = 11002
+DEFAULT_UDP_PORT = 11003
 DEFAULT_WS_PORT  = 8889
 
 
@@ -122,6 +123,55 @@ class BrokerPublisher:
 
     # context-manager sugar
     def __enter__(self) -> "BrokerPublisher":
+        self.connect()
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+
+class BrokerUdpPublisher:
+    """Sync UDP publisher: each publish() sends one datagram = one frame.
+
+    Fire-and-forget. No connection state, no acks, no per-message error.
+    The broker dispatches received datagrams to TCP subscribers (and SHM
+    subscribers, once Phase 5 lands) just like any other publish.
+
+    Usage:
+        with BrokerUdpPublisher("127.0.0.1", 11003, "input.knobs") as pub:
+            pub.publish(b'{"x":1}')
+    """
+
+    def __init__(self, host: str, port: int, topic: str):
+        self.host  = host
+        self.port  = port
+        self.topic = topic.encode("utf-8")
+        if len(self.topic) > TOPIC_MAX_LEN:
+            raise ValueError("topic too long")
+        self._sock: Optional[socket.socket] = None
+
+    def connect(self) -> None:
+        """Open the UDP socket. (UDP isn't really 'connected' — this just
+        records the destination so we can use send() instead of sendto().)"""
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect((self.host, self.port))
+        self._sock = s
+
+    def publish(self, payload: Union[bytes, bytearray, str]) -> None:
+        if self._sock is None:
+            raise RuntimeError("not connected; call connect() first")
+        if isinstance(payload, str):
+            payload = payload.encode("utf-8")
+        frame = encode_frame(self.topic, bytes(payload))
+        self._sock.send(frame)
+
+    def close(self) -> None:
+        if self._sock is not None:
+            try: self._sock.close()
+            except OSError: pass
+            self._sock = None
+
+    def __enter__(self) -> "BrokerUdpPublisher":
         self.connect()
         return self
 

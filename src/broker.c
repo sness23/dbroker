@@ -28,6 +28,7 @@
 
 #define PUB_PORT             11001
 #define SUB_PORT             11002
+#define UDP_PORT             11003
 #define LISTEN_BACKLOG       64
 #define READ_CHUNK           8192
 #define READ_BUF_INITIAL     8192
@@ -42,6 +43,7 @@
 typedef enum {
     EV_LISTEN_PUB,
     EV_LISTEN_SUB,
+    EV_LISTEN_UDP,
     EV_CLIENT,
 } ev_kind_t;
 
@@ -101,6 +103,7 @@ static volatile sig_atomic_t g_stop = 0;
 
 static ev_handle_t g_pub_handle = { EV_LISTEN_PUB };
 static ev_handle_t g_sub_handle = { EV_LISTEN_SUB };
+static ev_handle_t g_udp_handle = { EV_LISTEN_UDP };
 
 /* ----------- helpers */
 
@@ -130,6 +133,26 @@ static int make_listener(int port) {
     }
     if (set_nonblock(fd) < 0) {
         LOG_ERR("nonblock listener: %s", strerror(errno));
+        close(fd); return -1;
+    }
+    return fd;
+}
+
+static int make_udp_listener(int port) {
+    int fd = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (fd < 0) { LOG_ERR("udp socket: %s", strerror(errno)); return -1; }
+    int yes = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof yes);
+    int rcvbuf = 1 << 20;
+    /* Best-effort. Linux silently caps to /proc/sys/net/core/rmem_max. */
+    setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof rcvbuf);
+    struct sockaddr_in addr = {
+        .sin_family      = AF_INET,
+        .sin_addr.s_addr = htonl(INADDR_LOOPBACK),
+        .sin_port        = htons(port),
+    };
+    if (bind(fd, (struct sockaddr *)&addr, sizeof addr) < 0) {
+        LOG_ERR("bind udp/%d: %s", port, strerror(errno));
         close(fd); return -1;
     }
     return fd;
@@ -425,6 +448,51 @@ static void handle_sub_read(struct client *c) {
     }
 }
 
+/* ----------- UDP read */
+
+static void handle_udp_read(int fd) {
+    /* One datagram = one frame. We loop until EAGAIN. */
+    static uint8_t buf[FRAME_MAX_LEN + 16];
+    for (;;) {
+        struct sockaddr_in src;
+        socklen_t sl = sizeof src;
+        ssize_t n = recvfrom(fd, buf, sizeof buf, 0,
+                             (struct sockaddr *)&src, &sl);
+        if (n < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+            if (errno == EINTR) continue;
+            LOG_WARN("udp recvfrom: %s", strerror(errno));
+            break;
+        }
+        if (n == 0) continue;
+
+        frame_t f;
+        size_t  consumed;
+        frame_parse_result_t r = frame_parse(buf, (size_t)n, &f, &consumed);
+        if (r != FRAME_OK) {
+            LOG_WARN("udp dropping malformed datagram from %s:%u (%zd B)",
+                     inet_ntoa(src.sin_addr),
+                     (unsigned)ntohs(src.sin_port), n);
+            continue;
+        }
+        if (f.version != FRAME_VERSION) {
+            LOG_WARN("udp dropping unsupported version %u from %s:%u",
+                     (unsigned)f.version,
+                     inet_ntoa(src.sin_addr),
+                     (unsigned)ntohs(src.sin_port));
+            continue;
+        }
+        if (consumed != (size_t)n) {
+            LOG_WARN("udp datagram has %zd trailing bytes from %s:%u "
+                     "(parsing the leading frame anyway)",
+                     (ssize_t)n - (ssize_t)consumed,
+                     inet_ntoa(src.sin_addr),
+                     (unsigned)ntohs(src.sin_port));
+        }
+        dispatch_frame(buf, consumed, f.topic, f.topic_len);
+    }
+}
+
 /* ----------- accept */
 
 static void accept_loop(int listen_fd, enum client_kind kind) {
@@ -475,15 +543,18 @@ int main(int argc, char **argv) {
 
     int pub_fd = make_listener(PUB_PORT);
     int sub_fd = make_listener(SUB_PORT);
-    if (pub_fd < 0 || sub_fd < 0) return 1;
+    int udp_fd = make_udp_listener(UDP_PORT);
+    if (pub_fd < 0 || sub_fd < 0 || udp_fd < 0) return 1;
 
     if (epoll_add(pub_fd, EPOLLIN, &g_pub_handle) < 0 ||
-        epoll_add(sub_fd, EPOLLIN, &g_sub_handle) < 0) {
+        epoll_add(sub_fd, EPOLLIN, &g_sub_handle) < 0 ||
+        epoll_add(udp_fd, EPOLLIN, &g_udp_handle) < 0) {
         LOG_ERR("epoll_add listener: %s", strerror(errno));
         return 1;
     }
 
-    LOG_INFO("broker listening: pub=tcp/%d sub=tcp/%d", PUB_PORT, SUB_PORT);
+    LOG_INFO("broker listening: pub=tcp/%d sub=tcp/%d udp=udp/%d",
+             PUB_PORT, SUB_PORT, UDP_PORT);
 
     struct epoll_event events[EPOLL_BATCH];
     while (!g_stop) {
@@ -503,6 +574,9 @@ int main(int argc, char **argv) {
                 break;
             case EV_LISTEN_SUB:
                 accept_loop(sub_fd, CLIENT_SUB);
+                break;
+            case EV_LISTEN_UDP:
+                handle_udp_read(udp_fd);
                 break;
             case EV_CLIENT: {
                 struct client *c = (struct client *)h;
@@ -541,6 +615,7 @@ int main(int argc, char **argv) {
     while (g_clients) client_free(g_clients);
     close(pub_fd);
     close(sub_fd);
+    close(udp_fd);
     close(g_epfd);
     return 0;
 }
