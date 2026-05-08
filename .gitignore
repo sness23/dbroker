@@ -16,10 +16,11 @@ __pycache__/
 *.swp
 .DS_Store
 
-# Bench output
+# Bench artifacts and per-run output
 bench/results/
 *.bench.json
 *.bench.txt
+/tmp/broker-bench.sock
 
 # SHM artifacts (in case anything escapes /tmp)
 *.shm

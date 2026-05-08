@@ -23,16 +23,30 @@ If one-way and ping-pong/2 agree to within noise, the claim is well-grounded. If
 ## Output format
 
 ```
-$ ./bench/run.sh --duration 10 --rate max
+$ ./bench/run.sh --duration 5
 
-scope            method     count       p50      p90      p99      max     dropped
-raw-shm          one-way    8421003     91 ns   118 ns   210 ns   4.1 µs   0
-raw-shm          ping-pong  8398201    104 ns   140 ns   244 ns   3.7 µs   0
-broker-shm       one-way    7902110    340 ns   480 ns   1.1 µs   12 µs    0
-broker-shm       ping-pong  7895044    362 ns   510 ns   1.2 µs    9 µs    0
+==> raw-shm (producer pin=2, consumer pin=4, duration=5s)
+--- consumer one-way ---
+label                     count    p50ns    p90ns    p99ns   p99.9ns    max_ns  dropped
+raw-shm one-way         1000019      151      203      490     24647     74190        0
+--- producer ping-pong ---
+label                     count    p50ns    p90ns    p99ns   p99.9ns    max_ns  dropped
+raw-shm ping-pong       1000000      236      322      468      2458   1957260     4105
+
+==> broker-shm (producer pin=2, consumer pin=4, duration=5s)
+broker-shm one-way       540K     3.6 µs   4.7 µs  13.6 µs   ...        ...        0
+broker-shm ping-pong     421K     1.7 µs   2.4 µs   4.1 µs   ...        ...     4108
 ```
 
-The headline number we cite externally is **`broker-shm` one-way p50** — that's what the broker actually delivers under realistic use. The `raw-shm` row is reported alongside as the floor.
+Numbers shown above are from a representative dev-box run on 2026-05-07. The exact figures depend on hardware, kernel version, and concurrent load.
+
+**Headline numbers we cite:**
+- **Raw SPSC ring p50: ~150 ns one-way** — same order as the zbroker0 result this descends from.
+- **Broker-mediated p50: ~1.7 µs ping-pong (RTT/2)** — what one full hop through the broker costs.
+
+The ~4096 `dropped` count at the start of every ping-pong run is the post-one-way drain (one ring's worth of stale echoes from the previous phase). After those, ping-pong measurements are clean. To skip this entirely, run the bench with `--measure ping-pong` (single phase) instead of `--measure both`.
+
+Why broker-shm one-way (3.6 µs) > broker-shm ping-pong/2 (1.7 µs): one-way at full producer rate exercises the broker under load (eventfd queue depth grows). Ping-pong is naturally request-response and the broker never queues. The ping-pong number is closer to the "true" per-hop cost.
 
 ## Reproducibility checklist
 

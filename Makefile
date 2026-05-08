@@ -7,7 +7,7 @@ BROKER_HDRS := src/frame.h src/log.h src/shm.h
 
 .PHONY: all broker tools bench clean help test-smoke
 
-all: broker tools
+all: broker tools bench
 
 help:
 	@echo "Targets:"
@@ -27,12 +27,19 @@ tools: tools/broker-tail
 tools/broker-tail: tools/broker-tail.c src/frame.c src/frame.h
 	$(CC) $(CFLAGS) tools/broker-tail.c src/frame.c -o $@ $(LDFLAGS)
 
-bench:
-	@echo "[Phase 5] bench targets land later. See README.md."
-	@false
+BENCH_PRODUCER_SRCS := bench/bench-producer.c bench/raw-shm.c src/shm.c src/frame.c
+BENCH_CONSUMER_SRCS := bench/bench-consumer.c bench/raw-shm.c src/shm.c src/frame.c
+
+bench: bench/bench-producer bench/bench-consumer
+
+bench/bench-producer: $(BENCH_PRODUCER_SRCS) bench/bench-common.h bench/raw-shm.h src/shm.h src/frame.h
+	$(CC) $(CFLAGS) $(BENCH_PRODUCER_SRCS) -o $@ $(LDFLAGS)
+
+bench/bench-consumer: $(BENCH_CONSUMER_SRCS) bench/bench-common.h bench/raw-shm.h src/shm.h src/frame.h
+	$(CC) $(CFLAGS) $(BENCH_CONSUMER_SRCS) -o $@ $(LDFLAGS)
 
 clean:
-	rm -f src/*.o src/broker tools/broker-tail
+	rm -f src/*.o src/broker tools/broker-tail bench/bench-producer bench/bench-consumer
 
 test-smoke: all
 	@python3 test/smoke.py
