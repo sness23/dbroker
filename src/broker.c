@@ -20,15 +20,34 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/epoll.h>
+#include <sys/eventfd.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/types.h>
+#include <sys/un.h>
 #include <unistd.h>
+#include <linux/memfd.h>
 
 #include "frame.h"
 #include "log.h"
+#include "shm.h"
+
+#ifndef MFD_CLOEXEC
+#define MFD_CLOEXEC 0x0001U
+#endif
+
+/* memfd_create wasn't in glibc < 2.27 as a wrapper. Use the syscall directly
+ * to avoid surprises. */
+static int memfd_create_compat(const char *name, unsigned int flags) {
+    return (int)syscall(SYS_memfd_create, name, flags);
+}
 
 #define PUB_PORT             11001
 #define SUB_PORT             11002
 #define UDP_PORT             11003
+#define SHM_LISTEN_PATH      "/tmp/broker.sock"
 #define LISTEN_BACKLOG       64
 #define READ_CHUNK           8192
 #define READ_BUF_INITIAL     8192
@@ -44,7 +63,10 @@ typedef enum {
     EV_LISTEN_PUB,
     EV_LISTEN_SUB,
     EV_LISTEN_UDP,
+    EV_LISTEN_SHM,
     EV_CLIENT,
+    EV_SHM_HANDSHAKE,   /* unix-socket connection awaiting PUB/SUB line */
+    EV_SHM_CLIENT,      /* attached SHM client; events on its eventfd or unix sock */
 } ev_kind_t;
 
 typedef struct ev_handle {
@@ -95,6 +117,46 @@ struct client {
     struct client *next, *prev;
 };
 
+/* ---- SHM clients ---- */
+
+enum shm_role {
+    SHM_ROLE_PUB,    /* client writes ring; broker reads */
+    SHM_ROLE_SUB,    /* broker writes ring; client reads */
+};
+
+/* Transient state during the unix-socket handshake. */
+struct shm_handshake {
+    ev_handle_t ev;             /* MUST be first */
+    int      ufd;               /* connected unix socket */
+    uint8_t  rbuf[SUB_LINE_MAX];
+    size_t   rbuf_len;
+    char     peer[32];
+};
+
+struct shm_client {
+    ev_handle_t ev;             /* MUST be first */
+    int      ufd;               /* unix socket; EOF = client gone */
+    int      memfd;             /* dup of memfd we sent (kept so we can close) */
+    int      eventfd;           /* signalled by writer */
+    void    *ring;              /* mmap'd SHM_TOTAL_SIZE region */
+    enum shm_role role;
+    uint64_t local_read_seq;    /* broker's read cursor for PUB rings */
+    uint64_t dropped;
+    char    *topics[MAX_TOPICS_PER_SUB];
+    size_t   n_topics;
+    char     peer[32];
+    /* When we register the eventfd in epoll for PUB role we need a separate
+     * handle so the dispatcher can tell ufd events from eventfd events. */
+    ev_handle_t eventfd_ev;
+    struct shm_client *next, *prev;
+};
+
+static struct shm_client *g_shm_clients = NULL;
+
+/* Forward decls for SHM helpers used by dispatch_frame. */
+static void shm_sub_publish(struct shm_client *c,
+                            const uint8_t *raw, size_t raw_len);
+
 /* ----------- globals */
 
 static int g_epfd = -1;
@@ -104,6 +166,7 @@ static volatile sig_atomic_t g_stop = 0;
 static ev_handle_t g_pub_handle = { EV_LISTEN_PUB };
 static ev_handle_t g_sub_handle = { EV_LISTEN_SUB };
 static ev_handle_t g_udp_handle = { EV_LISTEN_UDP };
+static ev_handle_t g_shm_handle = { EV_LISTEN_SHM };
 
 /* ----------- helpers */
 
@@ -302,8 +365,20 @@ static int sub_matches(const struct client *c, const char *topic, uint16_t topic
 
 /* ----------- dispatch */
 
+static int shm_sub_matches(const struct shm_client *c,
+                           const char *topic, uint16_t topic_len) {
+    for (size_t i = 0; i < c->n_topics; i++) {
+        const char *t = c->topics[i];
+        size_t tl = strlen(t);
+        if (tl == (size_t)topic_len && memcmp(t, topic, topic_len) == 0)
+            return 1;
+    }
+    return 0;
+}
+
 static void dispatch_frame(const uint8_t *raw, size_t raw_len,
                            const char *topic, uint16_t topic_len) {
+    /* TCP subscribers */
     struct client *c = g_clients;
     while (c) {
         struct client *next = c->next;
@@ -314,6 +389,15 @@ static void dispatch_frame(const uint8_t *raw, size_t raw_len,
             (void)sub_drain(c);   /* sub_drain may free c, but never `next` */
         }
         c = next;
+    }
+    /* SHM subscribers */
+    struct shm_client *s = g_shm_clients;
+    while (s) {
+        struct shm_client *snext = s->next;
+        if (s->role == SHM_ROLE_SUB && shm_sub_matches(s, topic, topic_len)) {
+            shm_sub_publish(s, raw, raw_len);
+        }
+        s = snext;
     }
 }
 
@@ -525,6 +609,357 @@ static void accept_loop(int listen_fd, enum client_kind kind) {
     }
 }
 
+/* ----------- SHM transport */
+
+static int make_shm_listener(const char *path) {
+    /* Best-effort unlink first; ignore "no such file". */
+    if (unlink(path) < 0 && errno != ENOENT) {
+        LOG_WARN("unlink %s: %s", path, strerror(errno));
+    }
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (fd < 0) { LOG_ERR("unix socket: %s", strerror(errno)); return -1; }
+    struct sockaddr_un sa = { .sun_family = AF_UNIX };
+    snprintf(sa.sun_path, sizeof sa.sun_path, "%s", path);
+    if (bind(fd, (struct sockaddr *)&sa, sizeof sa) < 0) {
+        LOG_ERR("bind %s: %s", path, strerror(errno));
+        close(fd); return -1;
+    }
+    /* Permissive mode for the local user. */
+    if (chmod(path, 0600) < 0) {
+        LOG_WARN("chmod %s: %s", path, strerror(errno));
+    }
+    if (listen(fd, LISTEN_BACKLOG) < 0) {
+        LOG_ERR("listen %s: %s", path, strerror(errno));
+        close(fd); return -1;
+    }
+    return fd;
+}
+
+static void shm_handshake_free(struct shm_handshake *h) {
+    if (!h) return;
+    if (h->ufd >= 0) {
+        epoll_ctl(g_epfd, EPOLL_CTL_DEL, h->ufd, NULL);
+        close(h->ufd);
+    }
+    free(h);
+}
+
+static void shm_client_free(struct shm_client *c) {
+    if (!c) return;
+    if (c->prev) c->prev->next = c->next; else g_shm_clients = c->next;
+    if (c->next) c->next->prev = c->prev;
+    if (c->ufd >= 0) {
+        epoll_ctl(g_epfd, EPOLL_CTL_DEL, c->ufd, NULL);
+        close(c->ufd);
+    }
+    if (c->eventfd >= 0) {
+        if (c->role == SHM_ROLE_PUB)
+            epoll_ctl(g_epfd, EPOLL_CTL_DEL, c->eventfd, NULL);
+        close(c->eventfd);
+    }
+    if (c->ring) munmap(c->ring, SHM_TOTAL_SIZE);
+    if (c->memfd >= 0) close(c->memfd);
+    for (size_t i = 0; i < c->n_topics; i++) free(c->topics[i]);
+    LOG_INFO("shm disconnect %s (dropped=%llu)", c->peer,
+             (unsigned long long)c->dropped);
+    free(c);
+}
+
+/* Send "OK\n" + (memfd, eventfd) via SCM_RIGHTS, in one message. */
+static int shm_send_handshake_ack(int ufd, int memfd, int eventfd) {
+    char ok[] = "OK\n";
+    struct iovec iov = { .iov_base = ok, .iov_len = sizeof ok - 1 };
+
+    int fds[2] = { memfd, eventfd };
+    union {
+        char buf[CMSG_SPACE(sizeof fds)];
+        struct cmsghdr align;
+    } u;
+    memset(&u, 0, sizeof u);
+
+    struct msghdr msg = {
+        .msg_iov     = &iov,
+        .msg_iovlen  = 1,
+        .msg_control = u.buf,
+        .msg_controllen = sizeof u.buf,
+    };
+    struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
+    cmsg->cmsg_level = SOL_SOCKET;
+    cmsg->cmsg_type  = SCM_RIGHTS;
+    cmsg->cmsg_len   = CMSG_LEN(sizeof fds);
+    memcpy(CMSG_DATA(cmsg), fds, sizeof fds);
+
+    ssize_t n = sendmsg(ufd, &msg, MSG_NOSIGNAL);
+    if (n < 0) {
+        LOG_WARN("shm sendmsg: %s", strerror(errno));
+        return -1;
+    }
+    return 0;
+}
+
+/* Promote a handshake into a real shm_client. Returns NULL on error. */
+static struct shm_client *shm_client_attach(struct shm_handshake *h,
+                                            enum shm_role role,
+                                            char **topics, size_t n_topics) {
+    int memfd   = -1;
+    int evfd    = -1;
+    void *ring  = MAP_FAILED;
+    struct shm_client *c = NULL;
+
+    memfd = memfd_create_compat("broker-ring", MFD_CLOEXEC);
+    if (memfd < 0) { LOG_WARN("memfd_create: %s", strerror(errno)); goto fail; }
+    if (ftruncate(memfd, (off_t)SHM_TOTAL_SIZE) < 0) {
+        LOG_WARN("ftruncate ring: %s", strerror(errno)); goto fail;
+    }
+    ring = mmap(NULL, SHM_TOTAL_SIZE, PROT_READ | PROT_WRITE,
+                MAP_SHARED, memfd, 0);
+    if (ring == MAP_FAILED) {
+        LOG_WARN("mmap ring: %s", strerror(errno)); goto fail;
+    }
+    shm_ring_init(ring);
+
+    evfd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    if (evfd < 0) { LOG_WARN("eventfd: %s", strerror(errno)); goto fail; }
+
+    if (shm_send_handshake_ack(h->ufd, memfd, evfd) < 0) goto fail;
+
+    c = calloc(1, sizeof *c);
+    if (!c) goto fail;
+    c->ev.kind         = EV_SHM_CLIENT;
+    c->eventfd_ev.kind = EV_SHM_CLIENT;
+    c->ufd             = h->ufd;
+    c->memfd           = memfd;
+    c->eventfd         = evfd;
+    c->ring            = ring;
+    c->role            = role;
+    c->local_read_seq  = 0;
+    snprintf(c->peer, sizeof c->peer, "%s", h->peer);
+    for (size_t i = 0; i < n_topics; i++) c->topics[i] = topics[i];
+    c->n_topics = n_topics;
+
+    /* re-arm ufd in epoll under the new ev_handle (EV_SHM_CLIENT) */
+    if (epoll_mod(c->ufd, EPOLLIN, c) < 0) {
+        LOG_WARN("epoll_mod shm ufd: %s", strerror(errno));
+        c->ufd = -1; /* avoid double-close */
+        c->memfd = -1; c->eventfd = -1; c->ring = NULL;
+        free(c);
+        goto fail;
+    }
+
+    /* For PUB role, we listen on the eventfd to know when to drain the ring. */
+    if (role == SHM_ROLE_PUB) {
+        struct epoll_event ev = { .events = EPOLLIN, .data.ptr = &c->eventfd_ev };
+        if (epoll_ctl(g_epfd, EPOLL_CTL_ADD, evfd, &ev) < 0) {
+            LOG_WARN("epoll_add shm eventfd: %s", strerror(errno));
+            shm_client_free(c);
+            return NULL;
+        }
+    }
+
+    /* Insert into global list. */
+    c->next = g_shm_clients;
+    if (g_shm_clients) g_shm_clients->prev = c;
+    g_shm_clients = c;
+
+    /* The handshake struct's ufd ownership now belongs to the shm_client. */
+    h->ufd = -1;
+    free(h);
+    LOG_INFO("shm attach %s role=%s topics=%zu",
+             c->peer, role == SHM_ROLE_PUB ? "pub" : "sub", n_topics);
+    return c;
+
+fail:
+    if (ring != MAP_FAILED) munmap(ring, SHM_TOTAL_SIZE);
+    if (memfd >= 0)   close(memfd);
+    if (evfd  >= 0)   close(evfd);
+    for (size_t i = 0; i < n_topics; i++) free(topics[i]);
+    return NULL;
+}
+
+/* Parse "PUB\n" or "SUB topic [topic...]\n" from a freshly-handshaken client. */
+static int shm_parse_handshake(struct shm_handshake *h,
+                               enum shm_role *out_role,
+                               char **out_topics, size_t *out_n_topics) {
+    /* Find newline */
+    uint8_t *nl = memchr(h->rbuf, '\n', h->rbuf_len);
+    if (!nl) return 0;  /* need more bytes */
+    size_t line_len = (size_t)(nl - h->rbuf);
+    if (line_len > 0 && h->rbuf[line_len - 1] == '\r') line_len--;
+    char *line = (char *)h->rbuf;
+
+    *out_n_topics = 0;
+    if (line_len >= 3 && memcmp(line, "PUB", 3) == 0) {
+        *out_role = SHM_ROLE_PUB;
+        /* Optional trailing whitespace + topics ignored for PUB. The frame's
+         * own topic header is what routes. */
+        return 1;
+    }
+    if (line_len >= 3 && memcmp(line, "SUB", 3) == 0) {
+        *out_role = SHM_ROLE_SUB;
+        char *p = line + 3, *end = line + line_len;
+        while (p < end) {
+            while (p < end && (*p == ' ' || *p == '\t')) p++;
+            if (p >= end) break;
+            char *start = p;
+            while (p < end && *p != ' ' && *p != '\t') p++;
+            size_t tl = (size_t)(p - start);
+            if (tl == 0) continue;
+            if (tl > 65535)                     return -1;
+            if (*out_n_topics >= MAX_TOPICS_PER_SUB) return -1;
+            char *t = malloc(tl + 1);
+            if (!t) return -1;
+            memcpy(t, start, tl); t[tl] = '\0';
+            out_topics[(*out_n_topics)++] = t;
+        }
+        if (*out_n_topics == 0) return -1;
+        return 1;
+    }
+    return -1;
+}
+
+static void handle_shm_handshake_read(struct shm_handshake *h) {
+    for (;;) {
+        if (h->rbuf_len >= sizeof h->rbuf) {
+            LOG_WARN("shm handshake too long from %s", h->peer);
+            shm_handshake_free(h);
+            return;
+        }
+        ssize_t n = recv(h->ufd, h->rbuf + h->rbuf_len,
+                         sizeof h->rbuf - h->rbuf_len, 0);
+        if (n < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+            if (errno == EINTR) continue;
+            shm_handshake_free(h);
+            return;
+        }
+        if (n == 0) { shm_handshake_free(h); return; }
+        h->rbuf_len += (size_t)n;
+
+        enum shm_role role;
+        char *topics[MAX_TOPICS_PER_SUB] = {0};
+        size_t n_topics = 0;
+        int r = shm_parse_handshake(h, &role, topics, &n_topics);
+        if (r == 0) continue;       /* need more bytes */
+        if (r < 0) {
+            const char *err = "ERR bad shm handshake\n";
+            (void)send(h->ufd, err, strlen(err), MSG_NOSIGNAL);
+            for (size_t i = 0; i < n_topics; i++) free(topics[i]);
+            shm_handshake_free(h);
+            return;
+        }
+        /* parsed — promote to shm_client (consumes h on success) */
+        if (!shm_client_attach(h, role, topics, n_topics)) {
+            /* attach already cleaned up topics on failure */
+            shm_handshake_free(h);
+        }
+        return;
+    }
+}
+
+static void shm_accept_loop(int listen_fd) {
+    for (;;) {
+        struct sockaddr_un sa;
+        socklen_t sl = sizeof sa;
+        int fd = accept4(listen_fd, (struct sockaddr *)&sa, &sl,
+                         SOCK_NONBLOCK | SOCK_CLOEXEC);
+        if (fd < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+            if (errno == EINTR) continue;
+            LOG_WARN("shm accept: %s", strerror(errno));
+            break;
+        }
+        struct shm_handshake *h = calloc(1, sizeof *h);
+        if (!h) { close(fd); continue; }
+        h->ev.kind = EV_SHM_HANDSHAKE;
+        h->ufd = fd;
+        snprintf(h->peer, sizeof h->peer, "shm/%d", fd);
+        struct epoll_event ev = { .events = EPOLLIN, .data.ptr = h };
+        if (epoll_ctl(g_epfd, EPOLL_CTL_ADD, fd, &ev) < 0) {
+            LOG_WARN("epoll_add shm handshake: %s", strerror(errno));
+            close(fd); free(h);
+            continue;
+        }
+        LOG_INFO("shm connect %s", h->peer);
+    }
+}
+
+/* Drain all available frames from a PUB client's ring and dispatch each. */
+static void shm_drain_pub(struct shm_client *c) {
+    /* clear eventfd */
+    uint64_t ev_count;
+    while (read(c->eventfd, &ev_count, sizeof ev_count) == sizeof ev_count) {}
+
+    shm_ring_header_t *h = (shm_ring_header_t *)c->ring;
+    uint64_t write_seq = __atomic_load_n(&h->write_seq, __ATOMIC_ACQUIRE);
+
+    /* Detect overflow: we fell behind by more than the ring can hold. */
+    if (write_seq - c->local_read_seq > SHM_SLOT_COUNT) {
+        uint64_t skipped = (write_seq - c->local_read_seq) - SHM_SLOT_COUNT;
+        c->dropped += skipped;
+        c->local_read_seq = write_seq - SHM_SLOT_COUNT;
+    }
+
+    while (c->local_read_seq < write_seq) {
+        shm_slot_t *slot = shm_slot_at(c->ring, c->local_read_seq);
+        uint32_t wire_len = slot->wire_len;
+        if (wire_len == 0 || wire_len > sizeof slot->payload) {
+            LOG_WARN("shm pub %s: bad wire_len %u at seq %llu",
+                     c->peer, (unsigned)wire_len,
+                     (unsigned long long)c->local_read_seq);
+            c->local_read_seq++;
+            continue;
+        }
+        /* Parse the v1 frame from the slot. The slot contains the full wire
+         * frame starting at the u32 total_len header. */
+        frame_t f; size_t consumed;
+        frame_parse_result_t r = frame_parse(slot->payload, wire_len,
+                                             &f, &consumed);
+        if (r != FRAME_OK) {
+            LOG_WARN("shm pub %s: malformed frame at seq %llu",
+                     c->peer, (unsigned long long)c->local_read_seq);
+        } else if (f.version != FRAME_VERSION) {
+            LOG_WARN("shm pub %s: unsupported version %u",
+                     c->peer, (unsigned)f.version);
+        } else {
+            /* Copy out before dispatch, since dispatch may write back into
+             * the same ring (cross-transport fan-out to a SHM SUB). */
+            uint8_t copy[SHM_SLOT_SIZE];
+            memcpy(copy, slot->payload, wire_len);
+            /* Re-parse from copy so frame pointers are stable. */
+            frame_t fc; size_t cc;
+            (void)frame_parse(copy, wire_len, &fc, &cc);
+            dispatch_frame(copy, wire_len, fc.topic, fc.topic_len);
+        }
+        c->local_read_seq++;
+        __atomic_store_n(&h->read_seq, c->local_read_seq, __ATOMIC_RELEASE);
+    }
+}
+
+/* Append a frame to a SUB client's ring. Single-writer (broker), so no CAS. */
+static void shm_sub_publish(struct shm_client *c,
+                            const uint8_t *raw, size_t raw_len) {
+    if (raw_len > SHM_FRAME_MAX) {
+        c->dropped++;
+        LOG_WARN("shm sub %s: frame too large (%zu > %u)",
+                 c->peer, raw_len, (unsigned)SHM_FRAME_MAX);
+        return;
+    }
+    shm_ring_header_t *h = (shm_ring_header_t *)c->ring;
+    uint64_t seq = h->write_seq;       /* we are the only writer */
+    shm_slot_t *slot = shm_slot_at(c->ring, seq);
+    memcpy(slot->payload, raw, raw_len);
+    slot->wire_len = (uint32_t)raw_len;
+    __atomic_store_n(&h->write_seq, seq + 1, __ATOMIC_RELEASE);
+
+    /* Wake the reader. Failures are non-fatal — reader will catch up next
+     * time it's woken or polls. */
+    uint64_t one = 1;
+    ssize_t w = write(c->eventfd, &one, sizeof one);
+    if (w < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+        LOG_WARN("shm sub %s eventfd write: %s", c->peer, strerror(errno));
+    }
+}
+
 /* ----------- main loop */
 
 static void on_signal(int sig) { (void)sig; g_stop = 1; }
@@ -544,17 +979,19 @@ int main(int argc, char **argv) {
     int pub_fd = make_listener(PUB_PORT);
     int sub_fd = make_listener(SUB_PORT);
     int udp_fd = make_udp_listener(UDP_PORT);
-    if (pub_fd < 0 || sub_fd < 0 || udp_fd < 0) return 1;
+    int shm_fd = make_shm_listener(SHM_LISTEN_PATH);
+    if (pub_fd < 0 || sub_fd < 0 || udp_fd < 0 || shm_fd < 0) return 1;
 
     if (epoll_add(pub_fd, EPOLLIN, &g_pub_handle) < 0 ||
         epoll_add(sub_fd, EPOLLIN, &g_sub_handle) < 0 ||
-        epoll_add(udp_fd, EPOLLIN, &g_udp_handle) < 0) {
+        epoll_add(udp_fd, EPOLLIN, &g_udp_handle) < 0 ||
+        epoll_add(shm_fd, EPOLLIN, &g_shm_handle) < 0) {
         LOG_ERR("epoll_add listener: %s", strerror(errno));
         return 1;
     }
 
-    LOG_INFO("broker listening: pub=tcp/%d sub=tcp/%d udp=udp/%d",
-             PUB_PORT, SUB_PORT, UDP_PORT);
+    LOG_INFO("broker listening: pub=tcp/%d sub=tcp/%d udp=udp/%d shm=%s",
+             PUB_PORT, SUB_PORT, UDP_PORT, SHM_LISTEN_PATH);
 
     struct epoll_event events[EPOLL_BATCH];
     while (!g_stop) {
@@ -578,6 +1015,43 @@ int main(int argc, char **argv) {
             case EV_LISTEN_UDP:
                 handle_udp_read(udp_fd);
                 break;
+            case EV_LISTEN_SHM:
+                shm_accept_loop(shm_fd);
+                break;
+            case EV_SHM_HANDSHAKE: {
+                struct shm_handshake *sh = (struct shm_handshake *)h;
+                handle_shm_handshake_read(sh);
+                break;
+            }
+            case EV_SHM_CLIENT: {
+                /* Could be the unix socket (EOF detection) or the eventfd
+                 * (ring has data). Distinguish via pointer identity. */
+                struct shm_client *sc;
+                int is_eventfd = 0;
+                /* Trick: g_shm_clients walk to find which struct this ptr
+                 * belongs to. ptr equals either &client->ev or
+                 * &client->eventfd_ev. */
+                for (sc = g_shm_clients; sc; sc = sc->next) {
+                    if ((ev_handle_t *)sc == h)               break;
+                    if (&sc->eventfd_ev == h) { is_eventfd = 1; break; }
+                }
+                if (!sc) break;   /* freed during this batch */
+                if (is_eventfd) {
+                    if (sc->role == SHM_ROLE_PUB) shm_drain_pub(sc);
+                } else {
+                    /* unix socket event: drain & detect EOF */
+                    char tmp[64];
+                    ssize_t r;
+                    int gone = 0;
+                    do { r = recv(sc->ufd, tmp, sizeof tmp, 0); } while (r > 0);
+                    if (r == 0) gone = 1;
+                    else if (r < 0 && errno != EAGAIN
+                                   && errno != EWOULDBLOCK) gone = 1;
+                    if (events[i].events & (EPOLLERR | EPOLLHUP)) gone = 1;
+                    if (gone) shm_client_free(sc);
+                }
+                break;
+            }
             case EV_CLIENT: {
                 struct client *c = (struct client *)h;
                 if (c->kind == CLIENT_PUB) {
@@ -613,9 +1087,12 @@ int main(int argc, char **argv) {
 
     LOG_INFO("shutting down");
     while (g_clients) client_free(g_clients);
+    while (g_shm_clients) shm_client_free(g_shm_clients);
     close(pub_fd);
     close(sub_fd);
     close(udp_fd);
+    close(shm_fd);
+    unlink(SHM_LISTEN_PATH);
     close(g_epfd);
     return 0;
 }

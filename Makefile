@@ -2,8 +2,8 @@ CC      ?= gcc
 CFLAGS  ?= -O2 -g -Wall -Wextra -Wpedantic -std=c11 -D_GNU_SOURCE
 LDFLAGS ?=
 
-BROKER_SRCS := src/broker.c src/frame.c
-BROKER_HDRS := src/frame.h src/log.h
+BROKER_SRCS := src/broker.c src/frame.c src/shm.c
+BROKER_HDRS := src/frame.h src/log.h src/shm.h
 
 .PHONY: all broker tools bench clean help test-smoke
 
@@ -43,4 +43,7 @@ test-client: all
 test-relay: all
 	@python3 test/test_relay.py
 
-test: test-smoke test-client test-relay
+test-shm: all
+	@python3 test/test_shm.py
+
+test: test-smoke test-client test-relay test-shm

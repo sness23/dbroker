@@ -11,7 +11,9 @@ A small, local-first message broker. Single C process, three transports (TCP / U
 | 2 | done | `zknobs` + `spacemouse` `--target` flag, `broker_client.py` |
 | 3 | done | Python relay → smol6; end-to-end test in place |
 | 4 | done | UDP transport (publish-only) + cross-transport fan-out test |
-| 5 | not started | SHM transport (port from zbroker0) |
+| 5a | done | SHM transport (SPSC ring + memfd + eventfd via SCM_RIGHTS) |
+| 5b | not started | Bench harness (raw + broker-mediated, one-way + ping-pong) |
+| 5c | not started | `broker-shm://` target in zknobs/spacemouse |
 | 6 | not started | Recorder + replay |
 | 7 | not started | Mirror smol6, OBS overlay |
 
