@@ -74,7 +74,46 @@ Two named topics for the first integration:
 - `input.knobs` — events from `zknobs` (Midi Fighter Twister)
 - `input.spacemouse` — events from `spacemouse` (3Dconnexion via spacenavd)
 
-Topics are dynamic: any UTF-8 byte string up to 255 bytes. Subscribers register at connect time.
+Topics are dynamic: any UTF-8 byte string up to 65535 bytes. Subscribers register at connect time.
+
+## Running the full system
+
+The broker fans every input event out to as many consumers as you start. The current consumer roster:
+
+| Consumer | What it does | How |
+|----------|--------------|-----|
+| smol6 (main) | Molecular viewer on default WS port 8889 | `tools/broker-relay --ws-url ws://127.0.0.1:8889` |
+| smol6 (side) | A second smol6 window on 9889 — same input, mirrored | `tools/broker-relay --ws-url ws://127.0.0.1:9889` |
+| ChimeraX | Native ChimeraX 6-DOF + knob driver | `clients/chimerax/chimerax_broker.py` (run from inside ChimeraX) |
+| `broker-tail` | Debug eyeball | `tools/broker-tail input.knobs input.spacemouse` |
+| `broker-record` | Session capture | `tools/broker-record session.brec --topic input.knobs --topic input.spacemouse` |
+
+Typical "main + side smol6 + ChimeraX" setup:
+
+```bash
+# 1. broker (must be first)
+~/data/dev/broker/src/broker
+
+# 2. smol6 main (default ports 8888/8889)
+cd ~/github/sness23/smol6 && npm run dev
+
+# 3. smol6 side (ports 9888/9889, separate Chromium profile, Vite on 5174)
+cd ~/github/sness23/smol6 && npm run dev:side
+# (alternatively: ./smol-side runs the packaged AppImage with the same env)
+
+# 4. one relay per smol6 instance
+~/data/dev/broker/tools/broker-relay --ws-url ws://127.0.0.1:8889
+~/data/dev/broker/tools/broker-relay --ws-url ws://127.0.0.1:9889
+
+# 5. ChimeraX consumer (from inside ChimeraX command line)
+runscript "/home/sness/data/dev/broker/clients/chimerax/chimerax_broker.py"
+
+# 6. producers
+python ~/github/sness23/zknobs/zknobs.py     --target broker://127.0.0.1:11001/input.knobs
+python ~/github/sness23/spacemouse/spacemouse.py --target broker://127.0.0.1:11001/input.spacemouse
+```
+
+Adding more consumers requires no broker changes — they just `BrokerSubscriber("127.0.0.1", 11002, [topics])` (Python) or speak the protocol directly.
 
 ## Related
 
