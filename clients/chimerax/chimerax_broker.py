@@ -36,11 +36,21 @@ DEFAULT_TOPICS = "input.spacemouse,input.knobs"
 # Tunables. 512 matches the ±512 range that ChimeraX's spacenavigator was
 # calibrated against; zknobs deltas (±500 / ±5000 per click) land in roughly
 # the same ballpark, so one set of constants works for both.
-TRANS_F   = 1.0     # translation speed multiplier
-ROT_F     = 30.0    # rotation degrees at full deflection (matches snav f=30)
+# Adjust TRANS_F / ROT_F for overall sensitivity; INVERT_* to flip an axis
+# whose direction feels wrong. After editing, re-runscript to apply.
+TRANS_F   = 0.5     # translation speed multiplier (was 1.0)
+ROT_F     = 10.0    # rotation degrees at full deflection (was 30)
 TRANS_REF = 512.0
 ROT_REF   = 512.0
 RATE_STALE_SEC = 0.15  # if no spacemouse event for this long, zero the rate
+
+# Per-axis sign flips. Set to -1 to invert that axis.
+SIGN_X  =  1
+SIGN_Y  =  1
+SIGN_Z  = -1   # spacemouse "push forward" should move the model AWAY from viewer
+SIGN_RX =  1
+SIGN_RY =  1
+SIGN_RZ =  1
 
 
 class _State:
@@ -64,12 +74,12 @@ class _State:
 
     def add_motion(self, topic_bytes, payload):
         vals = [
-            float(payload.get("x",  0)),
-            float(payload.get("y",  0)),
-            float(payload.get("z",  0)),
-            float(payload.get("rx", 0)),
-            float(payload.get("ry", 0)),
-            float(payload.get("rz", 0)),
+            SIGN_X  * float(payload.get("x",  0)),
+            SIGN_Y  * float(payload.get("y",  0)),
+            SIGN_Z  * float(payload.get("z",  0)),
+            SIGN_RX * float(payload.get("rx", 0)),
+            SIGN_RY * float(payload.get("ry", 0)),
+            SIGN_RZ * float(payload.get("rz", 0)),
         ]
         with self.lock:
             if topic_bytes == b"input.spacemouse":
@@ -245,10 +255,15 @@ def _parse_args(argv):
     return p.parse_args(argv)
 
 
-# `session` is provided by ChimeraX's runscript wrapper as a global.
-_args = _parse_args(sys.argv[1:])
-_topics = [t.strip() for t in _args.topics.split(",") if t.strip()]
-if _args.command == "stop":
-    stop(session)  # noqa: F821 — provided by runscript
-else:
-    start(session, _args.host, _args.port, _topics)  # noqa: F821
+# `session` is provided by ChimeraX's `runscript` wrapper (and by the
+# ~/chimerax_start/ exec mechanism) as a global. When the file is imported
+# as a normal Python module (e.g. from a startup hook that wants to call
+# start() with custom args), `session` is NOT present and we must skip
+# this block — otherwise we'd hit NameError on the script's top-level.
+if "session" in globals():
+    _args = _parse_args(sys.argv[1:])
+    _topics = [t.strip() for t in _args.topics.split(",") if t.strip()]
+    if _args.command == "stop":
+        stop(session)  # noqa: F821 — provided by runscript
+    else:
+        start(session, _args.host, _args.port, _topics)  # noqa: F821
